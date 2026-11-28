@@ -5,6 +5,7 @@ services:
     environment:
       INSTANCE_NAME: instance-a
       INSTANCE_GENERATION: "1"
+      INSTANCE_MAX_CONCURRENCY: "100"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8101/health')"]
       interval: 3s
@@ -17,6 +18,7 @@ services:
     environment:
       INSTANCE_NAME: instance-b
       INSTANCE_GENERATION: "1"
+      INSTANCE_MAX_CONCURRENCY: "100"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8102/health')"]
       interval: 3s
@@ -30,6 +32,7 @@ services:
       INSTANCE_BASE_URLS: http://instance-a:8101,http://instance-b:8102
       SAMPLE_INTERVAL: "2"
       DRAIN_POLL_INTERVAL: "0.1"
+      WORK_TIMEOUT: "30"
     ports:
       - "8000:8000"
     depends_on:

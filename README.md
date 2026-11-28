@@ -63,12 +63,46 @@ pip install -r requirements.txt
 ## 演练页能做什么
 
 - 批量发请求（轮询 / 随机），draining 实例自动跳过；
+- **为两台实例分别设置并发上限**；调低上限时已接的请求继续执行，
+  实例的实际在途数降到新上限以下后才会接新单；
+- **满载分流**：首选实例明确 429 满载时立即改试另一台仍在接单的实例，
+  两台都明确报满才记为“双机满载”；转发超时/连接中断记为“结果未知”并停止
+  转发；页面逐条列出每条请求尝试过的实例与结果；
 - 对任意实例**立即采样**，查看 carried / last_value / contribution 账本；
 - 单步操作：drain、resume、retry；
 - 一键整台替换（drain → 等在途 → 最终采样 → 换新）；
 - 故障注入：慢响应（让替换进入在途等待）、采样失败（让最终采样失败、
   保留旧实例重试）、迟到采样（验证被代号校验拒绝）；
 - 实时事件日志与全站总数展示。
+
+## 并发上限与满载分流
+
+实例侧（`/work`）的接单判定按顺序为：
+
+1. `draining` → **503**（排空中，不是满载）；
+2. `in_flight >= max_concurrency` → **429**（明确满载，未接单）；
+3. 否则接单，`in_flight += 1`，处理完成后才计入本实例完成数。
+
+判定与自增之间没有 await，是原子的；**调低上限不会打断在途请求**。
+
+编排器转发单条请求的规则：
+
+| 情形 | 行为 | 结果 |
+| --- | --- | --- |
+| 首选返回 200 | 停止 | `accepted` 已接单 |
+| 首选返回 429 满载 | 立即试另一台仍在接单的实例 | 继续 |
+| 两台都返回 429 | 停止 | `overloaded` 双机满载 |
+| 首选超时 / 连接中断 | **停止，不重发** | `unknown` 结果未知 |
+| 首选返回 503 / 其它明确错误 | 停止并如实返回 | `draining` / `failed` |
+
+- 首选实例仍按原有规则选择（轮询 / 随机，只在 serving 的实例中选）；
+- 每条结果都带 `attempts` 列表，逐条记录尝试过的实例、结果、耗时，
+  首选那条标 `preferred: true`；
+- `/metrics` 依旧按实例**实际完成数**采样累计，所以转发超时后实例端仍然
+  跑完的请求，会在后续采样（含周期采样）时计入 `site_completed_requests_total`。
+
+转发超时可通过 `POST /api/config/work-timeout {timeout}` 调整（默认 30 秒，
+环境变量 `WORK_TIMEOUT`）；把它调得比实例慢响应更短即可复现“结果未知”。
 
 ## HTTP 接口摘要
 
@@ -77,8 +111,10 @@ pip install -r requirements.txt
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/metrics` | Prometheus 文本，含 `site_completed_requests_total` |
-| GET | `/api/state` | 两槽位账本与事件日志 |
-| POST | `/api/requests` | 模拟 LB 发业务请求 `{count, mode}` |
+| GET | `/api/state` | 两槽位账本、并发上限/在途数与事件日志 |
+| POST | `/api/requests` | 模拟 LB 发业务请求 `{count, mode}`，返回逐条 `attempts` |
+| POST | `/api/config/work-timeout` | 设置业务转发超时 `{timeout}` |
+| POST | `/api/slots/{a|b}/limit` | 设置实例并发上限 `{max_concurrency}` |
 | POST | `/api/slots/{a|b}/sample` | 手动采样 |
 | POST | `/api/slots/{a|b}/replace` | 整台替换；未完成返回 202，旧实例保留 |
 | POST | `/api/slots/{a|b}/retry` | 最终采样失败后的重试 |
@@ -87,8 +123,9 @@ pip install -r requirements.txt
 | POST | `/api/slots/{a|b}/fail-sample` | 开/关节点采样失败 `{enabled}` |
 | POST | `/api/slots/{a|b}/debug/stale-sample` | 注入旧代号迟到采样，验证拒绝逻辑 |
 
-实例（8101/8102）：`POST /work`、`GET /metrics`、`GET /state`、
-`POST /control/{drain,resume,reset,slow,fail-sample}`、`GET /health`。
+实例（8101/8102）：`POST /work`（满载 429、排空 503）、`GET /metrics`、
+`GET /state`、`POST /control/{drain,resume,reset,slow,fail-sample,limit}`、
+`GET /health`。实例并发上限默认读 `INSTANCE_MAX_CONCURRENCY`（默认 100）。
 
 ## 测试
 
@@ -101,4 +138,8 @@ python3 -m pytest tests/ -q
 - `tests/test_rollover_e2e.py`：真实 uvicorn 三进程端到端测试，覆盖
   基础采样计数、完整替换折叠、慢响应排空、采样失败保留与重试、
   并发采样不重计、迟到采样拒绝、替换期间另一槽位流量不中断、
-  Prometheus 文本格式。
+  Prometheus 文本格式；
+- `tests/test_capacity_spillover.py`：并发上限与满载分流端到端测试，覆盖
+  调低上限不打断在途、在途降到新上限以下才接新单、首选满载后分流、
+  双机满载判定、转发超时记为结果未知且不重发、超时后实例端完成数仍计入
+  `/metrics`、逐条尝试记录与原有首选规则。

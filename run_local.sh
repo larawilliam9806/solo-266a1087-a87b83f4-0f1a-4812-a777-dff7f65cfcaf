@@ -12,14 +12,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-INSTANCE_NAME=instance-a INSTANCE_GENERATION=1 \
+INSTANCE_NAME=instance-a INSTANCE_GENERATION=1 INSTANCE_MAX_CONCURRENCY=100 \
   "$PYTHON" -m uvicorn app.instance:app --host 127.0.0.1 --port 8101 &
 PIDS+=($!)
-INSTANCE_NAME=instance-b INSTANCE_GENERATION=1 \
+INSTANCE_NAME=instance-b INSTANCE_GENERATION=1 INSTANCE_MAX_CONCURRENCY=100 \
   "$PYTHON" -m uvicorn app.instance:app --host 127.0.0.1 --port 8102 &
 PIDS+=($!)
 INSTANCE_BASE_URLS="http://127.0.0.1:8101,http://127.0.0.1:8102" \
-SAMPLE_INTERVAL=2 DRAIN_POLL_INTERVAL=0.1 \
+SAMPLE_INTERVAL=2 DRAIN_POLL_INTERVAL=0.1 WORK_TIMEOUT=30 \
   "$PYTHON" -m uvicorn app.coordinator:app --host 127.0.0.1 --port 8000 &
 PIDS+=($!)
 

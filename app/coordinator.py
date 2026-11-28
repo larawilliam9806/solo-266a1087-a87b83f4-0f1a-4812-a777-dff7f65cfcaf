@@ -14,6 +14,18 @@
    ``site_completed_requests_total`` 在任何并发、迟到采样、替换失败重试下
    都不漏计、不重计、不倒退。
 
+满载分流（业务转发）
+====================
+* 每个请求仍按原有规则（轮询 / 随机，跳过 draining）选出**首选实例**；
+* 首选实例返回 **429**（明确满载未接单）时，立即改试另一台**仍在接单**
+  （coordinator 视角 serving、且本次还没试过）的实例；
+* 只有两台实例都明确返回 429，才把该请求记为 **双机满载**；
+* 转发**超时 / 连接中断**时无法确认实例是否接单：记为 **结果未知**，
+  并停止为该请求继续转发（绝不因“不确定”而向另一台重发）；
+* 每条请求都保留 ``attempts``，逐条列出尝试过的实例与结果；
+* ``/metrics`` 仍按实例实际完成数采样累计，因此转发超时后仍在实例端
+  跑完的请求，会在后续采样时被计入全站总数。
+
 正确性机制（关键）
 ==================
 * **每 slot 一把 asyncio.Lock**：同一 slot 的采样 / 替换 / 故障注入串行化，
@@ -65,6 +77,9 @@ class Slot:
     last_value: int = 0
     last_generation: Optional[int] = None
     status: str = "serving"  # serving | draining
+    # 实例侧并发上限与当前在途数（来自最近一次 /metrics 采样），用于展示。
+    max_concurrency: Optional[int] = None
+    in_flight: Optional[int] = None
     last_sample_ok: Optional[bool] = None
     last_sample_error: Optional[str] = None
     last_sample_at: Optional[float] = None
@@ -82,6 +97,8 @@ class Slot:
             "last_value": self.last_value,
             "last_generation": self.last_generation,
             "contribution": self.contribution(),
+            "max_concurrency": self.max_concurrency,
+            "in_flight": self.in_flight,
             "last_sample_ok": self.last_sample_ok,
             "last_sample_error": self.last_sample_error,
             "last_sample_at": self.last_sample_at,
@@ -106,6 +123,9 @@ _METRIC_RE = re.compile(
 _INFLIGHT_RE = re.compile(
     r'^instance_in_flight_requests\{[^}]*\}\s+(\d+)\s*$', re.MULTILINE
 )
+_MAX_CONCURRENCY_RE = re.compile(
+    r'^instance_max_concurrency\{[^}]*\}\s+(\d+)\s*$', re.MULTILINE
+)
 
 
 class SampleRejected(Exception):
@@ -120,12 +140,20 @@ class RequestsBody(BaseModel):
     mode: str = "round_robin"  # round_robin | random
 
 
+class LimitBody(BaseModel):
+    max_concurrency: int
+
+
 class ReplaceBody(BaseModel):
     wait_timeout: float = 30.0  # 等在途请求的最长秒数
 
 
 class SlowBody(BaseModel):
     delay: float = 0.0
+
+
+class WorkTimeoutBody(BaseModel):
+    timeout: float = 30.0
 
 
 class FailBody(BaseModel):
@@ -184,6 +212,7 @@ def create_app() -> FastAPI:
     events: deque[dict] = deque(maxlen=200)
     poll_interval = float(os.environ.get("DRAIN_POLL_INTERVAL", "0.1"))
     sample_interval = float(os.environ.get("SAMPLE_INTERVAL", "2"))
+    work_timeout = float(os.environ.get("WORK_TIMEOUT", "30"))
     bg_tasks: list[asyncio.Task] = []
 
     def log(event: str, **fields) -> None:
@@ -198,15 +227,25 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI):
         # ---- 启动：httpx 客户端、代号对齐、后台周期采样 -------------------
         app.state.client = httpx.AsyncClient(timeout=3.0)
+        # 业务转发单独一条超时预算：等慢响应可以更久；演示“转发超时”
+        # 时可把实例慢响应调得比它更长，从而得到“结果未知”。
+        app.state.work_timeout = work_timeout
+        app.state.work_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(work_timeout)
+        )
 
         async def bootstrap() -> None:
             for slot in slots.values():
                 try:
                     r = await app.state.client.get(f"{slot.base_url}/state")
                     r.raise_for_status()
-                    slot.expected_generation = r.json()["generation"]
+                    st = r.json()
+                    slot.expected_generation = st["generation"]
+                    slot.max_concurrency = st.get("max_concurrency")
+                    slot.in_flight = st.get("in_flight")
                     log("bootstrap", slot=slot.slot_id,
-                        generation=slot.expected_generation)
+                        generation=slot.expected_generation,
+                        max_concurrency=slot.max_concurrency)
                 except Exception as exc:  # 实例稍后才起来也没关系
                     log("bootstrap_failed", slot=slot.slot_id, error=str(exc))
 
@@ -237,23 +276,33 @@ def create_app() -> FastAPI:
                 task.cancel()
             await asyncio.gather(*bg_tasks, return_exceptions=True)
             await app.state.client.aclose()
+            await app.state.work_client.aclose()
 
     app = FastAPI(title="rollover-demo coordinator", lifespan=lifespan)
 
     # ---- 与实例交互的底层原语（调用方负责持锁） ---------------------------
-    async def _fetch_sample(slot: Slot) -> tuple[int, int]:
+    async def _fetch_sample(slot: Slot) -> tuple[int, int, Optional[int], Optional[int]]:
         r = await app.state.client.get(f"{slot.base_url}/metrics")
         r.raise_for_status()
         m = _METRIC_RE.search(r.text)
         if not m:
             raise SampleRejected("无法从实例 /metrics 解析计数器")
-        return int(m.group(1)), int(m.group(2))
+        in_flight = _INFLIGHT_RE.search(r.text)
+        limit = _MAX_CONCURRENCY_RE.search(r.text)
+        return (
+            int(m.group(1)),
+            int(m.group(2)),
+            int(in_flight.group(1)) if in_flight else None,
+            int(limit.group(1)) if limit else None,
+        )
 
     async def _sample_locked(slot: Slot, reason: str = "manual") -> bool:
         """执行一次采样并折叠。成功返回 True，失败记录原因并返回 False。"""
         try:
-            generation, value = await _fetch_sample(slot)
+            generation, value, in_flight, limit = await _fetch_sample(slot)
             fold_sample(slot, generation, value)
+            slot.in_flight = in_flight
+            slot.max_concurrency = limit
             slot.last_sample_ok = True
             slot.last_sample_error = None
             slot.last_sample_at = time.time()
@@ -300,65 +349,208 @@ def create_app() -> FastAPI:
     @app.get("/metrics")
     async def prometheus_metrics():
         # 同步快照、不 await：total 来自某一一致时刻的各 slot 贡献之和。
-        slot_lines = []
         total = 0
+        samples: dict[str, list[str]] = {
+            "slot_carried_requests": [],
+            "slot_sampled_requests": [],
+            "slot_status": [],
+            "slot_max_concurrency": [],
+            "slot_in_flight_requests": [],
+        }
         for slot in slots.values():
             snap = slot.snapshot()
             total += snap["contribution"]
             labels = f'slot="{slot.slot_id}",instance="{slot.name}"'
-            slot_lines.append(
-                f'# TYPE slot_carried_requests gauge\n'
-                f'slot_carried_requests{{{labels}}} {snap["carried"]}\n'
-                f'# TYPE slot_sampled_requests gauge\n'
+            samples["slot_carried_requests"].append(
+                f'slot_carried_requests{{{labels}}} {snap["carried"]}'
+            )
+            samples["slot_sampled_requests"].append(
                 f'slot_sampled_requests{{{labels},generation='
-                f'"{snap["last_generation"]}"}} {snap["last_value"]}\n'
-                f'# TYPE slot_status gauge\n'
+                f'"{snap["last_generation"] if snap["last_generation"] is not None else ""}"}}'
+                f' {snap["last_value"]}'
+            )
+            samples["slot_status"].append(
                 f'slot_status{{{labels},status="{snap["status"]}"}} 1'
             )
-        body = (
+            if snap["max_concurrency"] is not None:
+                samples["slot_max_concurrency"].append(
+                    f'slot_max_concurrency{{{labels}}} {snap["max_concurrency"]}'
+                )
+            if snap["in_flight"] is not None:
+                samples["slot_in_flight_requests"].append(
+                    f'slot_in_flight_requests{{{labels}}} {snap["in_flight"]}'
+                )
+
+        lines = [
             "# HELP site_completed_requests_total 全站累计完成请求数"
-            "（跨实例滚动替换累计，单调不减）\n"
-            "# TYPE site_completed_requests_total counter\n"
-            f"site_completed_requests_total {total}\n"
-            + "\n".join(slot_lines)
-            + "\n"
-        )
-        return PlainTextResponse(body)
+            "（跨实例滚动替换累计，单调不减）",
+            "# TYPE site_completed_requests_total counter",
+            f"site_completed_requests_total {total}",
+        ]
+        for name, body in samples.items():
+            lines.append(f"# TYPE {name} gauge")
+            lines.extend(body)
+        return PlainTextResponse("\n".join(lines) + "\n")
 
     # ---- 业务流量 --------------------------------------------------------
+    #
+    # 单条请求的转发结果分类：
+    #   accepted    实例返回 200（已接单，完成数要等实例真正做完才增加）
+    #   rejected    实例明确返回 429（满载未接单）
+    #   overloaded  两台实例都明确 429 —— 双机满载
+    #   draining    实例明确返回 503（排空中未接单）
+    #   failed      实例明确返回其它非 200（接单与否明确，非满载）
+    #   unknown     转发超时 / 连接中断 —— 无法确认是否接单，停止转发
     @app.post("/api/requests")
     async def send_requests(body: RequestsBody):
-        """模拟 LB 转发业务请求；draining 的 slot 跳过。"""
+        """模拟 LB 转发业务请求。
+
+        按原有规则选首选实例；首选明确满载(429)时立即试另一台仍在接单的
+        实例；两台都明确 429 才记为双机满载；超时/连接中断记为结果未知并
+        停止转发（不重发，避免重复请求）。
+        """
         if body.count <= 0 or body.count > 500:
             raise HTTPException(status_code=400, detail="count 需在 1..500")
-        serving = [s for s in slots.values() if s.status == "serving"]
-        if not serving:
+        if body.mode not in ("round_robin", "random"):
+            raise HTTPException(status_code=400, detail="mode 需为 round_robin 或 random")
+
+        ordered = list(slots.values())
+        if not any(s.status == "serving" for s in ordered):
             raise HTTPException(status_code=503, detail="所有 slot 都在排空，无实例接单")
 
         rr = {"i": 0}
 
-        async def one(n: int):
+        def pick_preferred() -> Optional[Slot]:
+            """原有规则：轮询/随机，只在“仍在接单”的实例中选。
+
+            “仍在接单”= coordinator 视角 serving（不是 draining），
+            这样的实例才可能被首选；draining 的实例不会被首选。
+            """
+            serving = [s for s in ordered if s.status == "serving"]
+            if not serving:
+                return None
             if body.mode == "random":
                 import random
 
-                slot = random.choice(serving)
-            else:
-                slot = serving[rr["i"] % len(serving)]
-                rr["i"] += 1
+                return random.choice(serving)
+            slot = serving[rr["i"] % len(serving)]
+            rr["i"] += 1
+            return slot
+
+        def fallback_candidates(preferred: Optional[Slot]) -> list[Slot]:
+            """首选之外、仍在接单的实例（draining 的不参与）。"""
+            return [
+                s for s in ordered
+                if s.status == "serving" and (preferred is None or s is not preferred)
+            ]
+
+        async def try_once(slot: Slot) -> dict:
+            started = time.time()
             try:
-                r = await app.state.client.post(f"{slot.base_url}/work")
-                return {"slot": slot.slot_id, "status": r.status_code,
-                        "body": r.json() if r.status_code == 200 else r.text}
+                r = await app.state.work_client.post(
+                    f"{slot.base_url}/work",
+                    timeout=httpx.Timeout(app.state.work_timeout),
+                )
             except httpx.HTTPError as exc:
-                return {"slot": slot.slot_id, "status": 0, "error": repr(exc)}
+                # 超时 / 连接重置 / 协议中断：无法确认实例是否已接单。
+                return {"slot": slot.slot_id, "name": slot.name,
+                        "outcome": "unknown", "status": None,
+                        "detail": f"{type(exc).__name__}: {exc}",
+                        "ms": round((time.time() - started) * 1000, 1)}
+            ms = round((time.time() - started) * 1000, 1)
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except Exception:
+                    data = {}
+                return {"slot": slot.slot_id, "name": slot.name,
+                        "outcome": "accepted", "status": 200,
+                        "generation": data.get("generation"),
+                        "request_id": data.get("request_id"),
+                        "completed_requests": data.get("completed_requests"),
+                        "ms": ms}
+            detail = r.text
+            if r.status_code == 429:
+                outcome = "rejected"
+            elif r.status_code == 503:
+                outcome = "draining"
+            else:
+                outcome = "failed"
+            return {"slot": slot.slot_id, "name": slot.name,
+                    "outcome": outcome, "status": r.status_code,
+                    "detail": detail, "ms": ms}
+
+        async def one(n: int) -> dict:
+            attempts: list[dict] = []
+            preferred = pick_preferred()
+            if preferred is None:
+                return {"n": n, "outcome": "no_candidate", "slot": None,
+                        "attempts": attempts}
+
+            attempt = await try_once(preferred)
+            attempt["n"] = n
+            attempt["preferred"] = True
+            attempts.append(attempt)
+            if attempt["outcome"] == "accepted":
+                return {"n": n, "outcome": "accepted",
+                        "slot": preferred.slot_id, "attempts": attempts}
+            if attempt["outcome"] == "unknown":
+                # 无法确认实例是否接单 —— 停止转发，绝不向另一台重发。
+                return {"n": n, "outcome": "unknown",
+                        "slot": preferred.slot_id, "attempts": attempts}
+            if attempt["outcome"] != "rejected":
+                # draining / failed：接单与否是明确的，但不是满载，
+                # 不属于“首选满载后分流”的情形，按原规则如实返回。
+                return {"n": n, "outcome": attempt["outcome"],
+                        "slot": preferred.slot_id, "attempts": attempts}
+
+            # 首选明确满载：立即试另一台仍在接单的实例（若有）。
+            for slot in fallback_candidates(preferred):
+                second = await try_once(slot)
+                second["n"] = n
+                second["preferred"] = False
+                attempts.append(second)
+                if second["outcome"] == "unknown":
+                    # 第二台的接单与否也无法确认，同样停止转发。
+                    return {"n": n, "outcome": "unknown",
+                            "slot": slot.slot_id, "attempts": attempts}
+                if second["outcome"] == "accepted":
+                    return {"n": n, "outcome": "accepted",
+                            "slot": slot.slot_id, "attempts": attempts}
+                if second["outcome"] != "rejected":
+                    return {"n": n, "outcome": second["outcome"],
+                            "slot": slot.slot_id, "attempts": attempts}
+
+            # 两台都明确报满，才记为双机满载。
+            overloaded = (len(attempts) >= 2 and
+                          all(a["outcome"] == "rejected" for a in attempts))
+            outcome = "overloaded" if overloaded else (
+                attempts[-1]["outcome"] if attempts else "no_candidate")
+            return {"n": n, "outcome": outcome,
+                    "slot": attempts[-1]["slot"] if attempts else None,
+                    "attempts": attempts}
 
         results = await asyncio.gather(*(one(i) for i in range(body.count)))
-        accepted = sum(1 for r in results if r["status"] == 200)
-        rejected = body.count - accepted
+        results.sort(key=lambda r: r["n"])
+
+        counts: dict[str, int] = {}
+        for r in results:
+            counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+        accepted = counts.get("accepted", 0)
+        unknown = counts.get("unknown", 0)
+        rejected = body.count - accepted - unknown
         log("requests_sent", count=body.count, accepted=accepted,
-            rejected=rejected)
-        return {"sent": body.count, "accepted": accepted,
-                "rejected": rejected, "results": results}
+            unknown=unknown, rejected=rejected,
+            overloaded=counts.get("overloaded", 0))
+        return {
+            "sent": body.count,
+            "accepted": accepted,
+            "rejected": rejected,
+            "unknown": unknown,
+            "overloaded": counts.get("overloaded", 0),
+            "outcomes": counts,
+            "results": results,
+        }
 
     # ---- 采样 ------------------------------------------------------------
     @app.post("/api/slots/{slot_id}/sample")
@@ -466,6 +658,34 @@ def create_app() -> FastAPI:
             result = await _post_control(slot, "slow", {"delay": body.delay})
         log("slow_injected", slot=slot.slot_id, delay=body.delay)
         return result
+
+    @app.post("/api/slots/{slot_id}/limit")
+    async def set_limit(slot_id: str, body: LimitBody):
+        """调整实例并发上限。调低时已接请求继续执行，在途数降到新上限以下才接新单。"""
+        slot = get_slot(slot_id)
+        if body.max_concurrency < 1:
+            raise HTTPException(status_code=400, detail="max_concurrency 至少为 1")
+        async with slot.lock:
+            result = await _post_control(
+                slot, "limit", {"max_concurrency": body.max_concurrency}
+            )
+            slot.max_concurrency = result["max_concurrency"]
+        log("limit_changed", slot=slot.slot_id,
+            max_concurrency=slot.max_concurrency,
+            in_flight=result.get("in_flight"))
+        return slot.snapshot()
+
+    @app.post("/api/config/work-timeout")
+    async def set_work_timeout(body: WorkTimeoutBody):
+        """调整业务转发超时（秒）。转发超时即记为结果未知并停止转发。
+
+        把实例的慢响应调得比它更长，就能稳定复现“结果未知”。
+        """
+        if body.timeout < 0.05:
+            raise HTTPException(status_code=400, detail="timeout 至少 0.05 秒")
+        app.state.work_timeout = body.timeout
+        log("work_timeout_changed", timeout=body.timeout)
+        return {"ok": True, "work_timeout": body.timeout}
 
     @app.post("/api/slots/{slot_id}/fail-sample")
     async def fail_sample(slot_id: str, body: FailBody):

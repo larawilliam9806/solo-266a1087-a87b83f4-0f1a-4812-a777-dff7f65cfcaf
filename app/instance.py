@@ -13,10 +13,23 @@
 实例自己只负责把状态如实暴露出来；**累计到全站总数、去重、防倒退全部由
 coordinator 负责**，实例不做全局聚合。
 
+并发上限
+========
+每个实例有自己的 ``max_concurrency``（默认读 ``INSTANCE_MAX_CONCURRENCY``，
+未配置时为 100）。``/work`` 的接单判定：
+
+* 先看 ``draining``：排空中直接 503（不是满载）；
+* 再看 ``in_flight >= max_concurrency``：明确满载，返回 **429**；
+* 否则 ``in_flight += 1`` 后开始处理，处理完才计数。
+
+判定与自增之间没有 await，因此是原子的。**调低上限不会打断已在途的请求**：
+这些请求继续跑完，新请求只有在 ``in_flight`` 真正降到新上限以下后才会被接单。
+
 慢响应 / 采样失败通过控制接口注入，用于演练：
 
 * ``POST /control/slow``：让接下来的 work 请求先 sleep 再完成；
-* ``POST /control/fail-sample``：让接下来的 ``GET /metrics`` 返回 500。
+* ``POST /control/fail-sample``：让接下来的 ``GET /metrics`` 返回 500；
+* ``POST /control/limit``：设置本实例的并发上限（不打断在途请求）。
 """
 
 from __future__ import annotations
@@ -39,6 +52,26 @@ class FailSampleBody(BaseModel):
     enabled: bool = True
 
 
+class LimitBody(BaseModel):
+    max_concurrency: int
+
+    def validated(self) -> int:
+        if self.max_concurrency < 1:
+            raise ValueError("max_concurrency 至少为 1")
+        return self.max_concurrency
+
+
+class WorkTimeoutBody(BaseModel):
+    delay: float = 0.0
+
+
+def _initial_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("INSTANCE_MAX_CONCURRENCY", "100")))
+    except ValueError:
+        return 100
+
+
 def create_app(instance_name: Optional[str] = None) -> FastAPI:
     """构造一个实例应用。
 
@@ -58,6 +91,8 @@ def create_app(instance_name: Optional[str] = None) -> FastAPI:
         "completed_requests": 0,
         "in_flight": 0,
         "draining": False,
+        "max_concurrency": _initial_limit(),
+        "rejected_overload": 0,
         "slow_delay": 0.0,
         "fail_sampling": False,
         "started_at": time.time(),
@@ -70,12 +105,19 @@ def create_app(instance_name: Optional[str] = None) -> FastAPI:
         """处理一个请求。
 
         draining 状态下直接 503 拒绝新请求（LB 会把流量切到另一台）。
-        进入处理先把 ``in_flight`` +1（在任何 await 之前），
-        这样编排器一旦观察到 draining + in_flight==0，就不可能再有
-        “漏网”的在途请求。
+        在途数已达 ``max_concurrency`` 时明确 429（满载，不是拒绝接单）。
+        两个判定与 ``in_flight += 1`` 之间没有任何 await，是原子的；
+        调低上限不打断已在途请求，降到新上限以下后才重新接单。
         """
         if state["draining"]:
             raise HTTPException(status_code=503, detail="instance is draining")
+        if state["in_flight"] >= state["max_concurrency"]:
+            state["rejected_overload"] += 1
+            raise HTTPException(
+                status_code=429,
+                detail=f"instance overloaded: in_flight={state['in_flight']} "
+                f">= max_concurrency={state['max_concurrency']}",
+            )
 
         state["in_flight"] += 1
         req_id = next(req_seq)
@@ -83,7 +125,7 @@ def create_app(instance_name: Optional[str] = None) -> FastAPI:
             delay = state["slow_delay"]
             if delay > 0:
                 await asyncio.sleep(delay)
-            # 只有真正处理完的请求才计数。503 拒接的不计。
+            # 只有真正处理完的请求才计数。503 排空 / 429 满载拒接的不计。
             state["completed_requests"] += 1
             return {
                 "instance": state["name"],
@@ -110,6 +152,10 @@ def create_app(instance_name: Optional[str] = None) -> FastAPI:
             f"{state['in_flight']}",
             f'instance_draining{{instance="{state["name"]}"}} '
             f"{1 if state['draining'] else 0}",
+            f'instance_max_concurrency{{instance="{state["name"]}"}} '
+            f"{state['max_concurrency']}",
+            f'instance_rejected_overload_total{{instance="{state["name"]}"}} '
+            f"{state['rejected_overload']}",
         ]
         # 纯文本由 coordinator 解析，Prometheus 抓 coordinator 的 /metrics 即可。
         from fastapi.responses import PlainTextResponse
@@ -145,6 +191,7 @@ def create_app(instance_name: Optional[str] = None) -> FastAPI:
         state["generation"] += 1
         state["completed_requests"] = 0
         state["draining"] = False
+        state["rejected_overload"] = 0
         state["slow_delay"] = 0.0
         state["fail_sampling"] = False
         state["started_at"] = time.time()
@@ -159,6 +206,17 @@ def create_app(instance_name: Optional[str] = None) -> FastAPI:
     async def set_fail_sample(body: FailSampleBody):
         state["fail_sampling"] = bool(body.enabled)
         return {"ok": True, "fail_sampling": state["fail_sampling"]}
+
+    @app.post("/control/limit")
+    async def set_limit(body: LimitBody):
+        """调整并发上限；已在途的请求不受影响，会继续执行到完成。"""
+        try:
+            limit = body.validated()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        state["max_concurrency"] = limit
+        return {"ok": True, "max_concurrency": limit,
+                "in_flight": state["in_flight"]}
 
     @app.get("/health")
     async def health():
